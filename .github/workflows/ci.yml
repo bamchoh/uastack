@@ -103,12 +103,35 @@ jobs:
         working-directory: tests/interop/dotnet
         run: dotnet run -c Release --no-build -- opc.tcp://localhost:48400
 
+      # A server with secure endpoints only: the .NET client reads the endpoints
+      # over a None channel (a discovery only channel) before it connects securely.
+      - name: Start secure-only server
+        run: |
+          cd "$RUNNER_TEMP"
+          GORACE="halt_on_error=1" ./opcuasrv -addr :48401 -url opc.tcp://localhost:48401 \
+            -pki "$RUNNER_TEMP/pki-secure" -autoaccept -secure-only > "$RUNNER_TEMP/server-secure.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/server-secure.pid"
+          for i in $(seq 1 30); do
+            if (echo > /dev/tcp/localhost/48401) 2>/dev/null; then
+              echo "server is up"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "server did not start"
+          cat "$RUNNER_TEMP/server-secure.log"
+          exit 1
+
+      - name: Run interop tests against the secure-only server
+        working-directory: tests/interop/dotnet
+        run: dotnet run -c Release --no-build -- opc.tcp://localhost:48401 Basic256Sha256
+
       - name: Check server for data races
         if: always()
         run: |
-          if grep -q "WARNING: DATA RACE" "$RUNNER_TEMP/server.log"; then
+          if grep -q "WARNING: DATA RACE" "$RUNNER_TEMP/server.log" "$RUNNER_TEMP/server-secure.log"; then
             echo "The race detector reported data races:"
-            cat "$RUNNER_TEMP/server.log"
+            cat "$RUNNER_TEMP/server.log" "$RUNNER_TEMP/server-secure.log"
             exit 1
           fi
           if ! kill -0 "$(cat "$RUNNER_TEMP/server.pid")" 2>/dev/null; then
