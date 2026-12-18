@@ -230,26 +230,43 @@ func TestClientChannelRenewsToken(t *testing.T) {
 	}
 }
 
+// A policy no endpoint offers is rejected as a policy (as the OPC Foundation
+// stack does), a policy offered in another mode as a mode.
 func TestClientChannelServerError(t *testing.T) {
 	tc := testCredentials(t)
-	cfg := &Config{
-		Credentials:      tc.forPolicy,
-		IsAllowed:        func(p string, _ ua.MessageSecurityMode) bool { return p == SecurityPolicyNone },
-		MinTokenLifetime: 1000, MaxTokenLifetime: 3_600_000,
+	cases := []struct {
+		name    string
+		allowed func(string, ua.MessageSecurityMode) bool
+		want    ua.StatusCode
+	}{
+		{"policy not offered", func(p string, _ ua.MessageSecurityMode) bool { return p == SecurityPolicyNone },
+			ua.StatusBadSecurityPolicyRejected},
+		{"mode not offered", func(p string, m ua.MessageSecurityMode) bool {
+			return p == SecurityPolicyBasic256Sha256 && m == ua.MessageSecurityModeSignAndEncrypt
+		}, ua.StatusBadSecurityModeRejected},
 	}
-	url := startEchoServer(t, cfg)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	conn, err := uacp.Dial(ctx, url, uacp.ClientLimits{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = OpenClientChannel(ctx, conn, ClientConfig{
-		SecurityPolicyURI: SecurityPolicyBasic256Sha256, SecurityMode: ua.MessageSecurityModeSign,
-		Local: tc.rsa, RemoteCertificate: tc.rsa.Certificate,
-	})
-	if !errors.Is(err, ua.StatusBadSecurityModeRejected) {
-		t.Fatalf("got %v, want BadSecurityModeRejected", err)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			cfg := &Config{
+				Credentials:      tc.forPolicy,
+				IsAllowed:        c.allowed,
+				MinTokenLifetime: 1000, MaxTokenLifetime: 3_600_000,
+			}
+			url := startEchoServer(t, cfg)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			conn, err := uacp.Dial(ctx, url, uacp.ClientLimits{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = OpenClientChannel(ctx, conn, ClientConfig{
+				SecurityPolicyURI: SecurityPolicyBasic256Sha256, SecurityMode: ua.MessageSecurityModeSign,
+				Local: tc.rsa, RemoteCertificate: tc.rsa.Certificate,
+			})
+			if !errors.Is(err, c.want) {
+				t.Fatalf("got %v, want %v", err, c.want)
+			}
+		})
 	}
 }
 

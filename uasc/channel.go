@@ -33,6 +33,8 @@ type Config struct {
 	// policies). It returns nil if the policy has no certificate.
 	Credentials func(policyURI string) *Credential
 	// IsAllowed reports whether an endpoint offers the policy/mode combination.
+	// A channel with SecurityPolicy None is accepted even if no endpoint offers
+	// it, but it is restricted to the discovery services (see DiscoveryOnly).
 	IsAllowed func(policyURI string, mode ua.MessageSecurityMode) bool
 	// VerifyCertificate validates the client certificate (chain). It returns nil
 	// if the certificate is trusted, or an error (preferably a ua.StatusCode).
@@ -68,6 +70,9 @@ type Channel struct {
 	remoteDER  []byte // as sent by the client (may contain a chain)
 	remotePub  crypto.PublicKey
 	local      *Credential // server certificate and key for the policy
+	// discoveryOnly is set on a channel with SecurityPolicy None when no
+	// endpoint offers None: it may only be used for the discovery services.
+	discoveryOnly bool
 
 	mu          sync.Mutex
 	tokens      []*token // tokens accepted for receiving, newest last
@@ -106,6 +111,13 @@ func (c *Channel) ID() uint32 { return c.id }
 
 // SecurityPolicy returns the negotiated policy.
 func (c *Channel) SecurityPolicy() *SecurityPolicy { return c.policy }
+
+// DiscoveryOnly reports whether the channel may only be used for the
+// discovery services (GetEndpoints, FindServers and FindServersOnNetwork).
+// That is the case for a channel with SecurityPolicy None when no endpoint
+// offers None: clients open one to read the endpoints before they connect
+// securely, as the OPC Foundation stack allows.
+func (c *Channel) DiscoveryOnly() bool { return c.discoveryOnly }
 
 // SecurityMode returns the negotiated message security mode.
 func (c *Channel) SecurityMode() ua.MessageSecurityMode { return c.mode }
@@ -246,6 +258,18 @@ func (c *Channel) handleOpen(ch *uacp.Chunk, first bool) error {
 	if !first && policy.URI != c.policy.URI {
 		return c.fail(ua.StatusBadSecurityPolicyRejected, "security policy changed")
 	}
+	discoveryOnly := c.discoveryOnly
+	if first && c.cfg.IsAllowed != nil {
+		// As the OPC Foundation stack does: a policy no endpoint offers is
+		// rejected, except None, which opens a discovery only channel.
+		switch {
+		case policy.IsNone():
+			discoveryOnly = !c.cfg.IsAllowed(policy.URI, ua.MessageSecurityModeNone)
+		case !c.cfg.IsAllowed(policy.URI, ua.MessageSecurityModeSign) &&
+			!c.cfg.IsAllowed(policy.URI, ua.MessageSecurityModeSignAndEncrypt):
+			return c.fail(ua.StatusBadSecurityPolicyRejected, "the security policy is not supported")
+		}
+	}
 
 	var plain []byte
 	if policy.IsNone() {
@@ -335,7 +359,7 @@ func (c *Channel) handleOpen(ch *uacp.Chunk, first bool) error {
 	}
 	if req.SecurityMode == ua.MessageSecurityModeInvalid ||
 		(policy.IsNone() != (req.SecurityMode == ua.MessageSecurityModeNone)) ||
-		(c.cfg.IsAllowed != nil && !c.cfg.IsAllowed(policy.URI, req.SecurityMode)) {
+		(!discoveryOnly && c.cfg.IsAllowed != nil && !c.cfg.IsAllowed(policy.URI, req.SecurityMode)) {
 		return c.fail(ua.StatusBadSecurityModeRejected, "security mode not allowed")
 	}
 	if !policy.IsNone() && len(req.ClientNonce) < policy.NonceLength {
@@ -387,6 +411,7 @@ func (c *Channel) handleOpen(ch *uacp.Chunk, first bool) error {
 	if first {
 		c.policy = policy
 		c.mode = req.SecurityMode
+		c.discoveryOnly = discoveryOnly
 		c.sendToken = tok
 	}
 	// Keep at most the current and the new token.
@@ -499,14 +524,24 @@ func (c *Channel) handleSymmetric(ch *uacp.Chunk) (Request, bool, error) {
 		return Request{}, false, err
 	}
 
+	discovery := c.discoveryOnly && ch.Type == uacp.MsgMessage
 	switch ch.ChunkType {
 	case uacp.ChunkAbort:
 		delete(c.chunks, reqID)
 		delete(c.chunkBytes, reqID)
 		return Request{}, false, nil
 	case uacp.ChunkIntermediate:
+		// On a discovery only channel, the first chunk of a request tells its
+		// type: anything but a discovery request is refused, and the channel is
+		// closed, before the rest is buffered (as the OPC Foundation stack does).
+		if _, started := c.chunks[reqID]; discovery && !started && !isDiscoveryRequest(body) {
+			return Request{}, false, c.refuseDiscovery(reqID, body, true)
+		}
 		c.chunks[reqID] = append(c.chunks[reqID], body)
 		c.chunkBytes[reqID] += len(body)
+		if discovery && c.chunkBytes[reqID] > discoveryMaxMessageSize {
+			return Request{}, false, c.refuseDiscovery(reqID, body, true)
+		}
 		if (c.conn.MaxChunkCount > 0 && uint32(len(c.chunks[reqID])) >= c.conn.MaxChunkCount) ||
 			(c.conn.MaxMessageSize > 0 && uint32(c.chunkBytes[reqID]) > c.conn.MaxMessageSize) {
 			return Request{}, false, c.fail(ua.StatusBadRequestTooLarge, "request too large")
@@ -530,6 +565,11 @@ func (c *Channel) handleSymmetric(ch *uacp.Chunk) (Request, bool, error) {
 		delete(c.chunkBytes, reqID)
 	}
 
+	if discovery && !isDiscoveryRequest(body) {
+		// A request in one chunk keeps the channel open.
+		return Request{}, false, c.refuseDiscovery(reqID, body, false)
+	}
+
 	d := ua.NewDecoder(body)
 	typeID := d.ReadNodeId()
 	msg := ua.NewStructureByEncodingID(typeID)
@@ -544,6 +584,52 @@ func (c *Channel) handleSymmetric(ch *uacp.Chunk) (Request, bool, error) {
 		return Request{}, false, c.fail(ua.StatusBadDecodingError, "malformed request")
 	}
 	return Request{RequestID: reqID, Body: msg}, true, nil
+}
+
+// discoveryMaxMessageSize limits the requests on a discovery only channel
+// (TcpMessageLimits.DefaultDiscoveryMaxMessageSize in the OPC Foundation stack).
+const discoveryMaxMessageSize = 65535
+
+// isDiscoveryRequest reports whether a request body (or its first chunk)
+// starts with the type of a discovery service request.
+func isDiscoveryRequest(body []byte) bool {
+	id := ua.NewDecoder(body).ReadNodeId()
+	if id.Namespace != 0 || id.Type != ua.IDNumeric {
+		return false
+	}
+	switch id.Numeric {
+	case (*ua.GetEndpointsRequest)(nil).BinaryEncodingID().Numeric,
+		(*ua.FindServersRequest)(nil).BinaryEncodingID().Numeric,
+		(*ua.FindServersOnNetworkRequest)(nil).BinaryEncodingID().Numeric:
+		return true
+	}
+	return false
+}
+
+// refuseDiscovery answers a request on a discovery only channel with
+// BadSecurityPolicyRejected. If closeChannel is set (a request in several
+// chunks, or one too large), the channel is closed afterwards.
+func (c *Channel) refuseDiscovery(reqID uint32, body []byte, closeChannel bool) error {
+	delete(c.chunks, reqID)
+	delete(c.chunkBytes, reqID)
+	// Every request starts with its type and the RequestHeader:
+	// AuthenticationToken, Timestamp, RequestHandle.
+	d := ua.NewDecoder(body)
+	d.ReadNodeId()
+	d.ReadNodeId()
+	d.ReadInt64()
+	handle := d.ReadUint32()
+	if d.Err() != nil {
+		handle = 0
+	}
+	c.logf("uasc: channel %d can only be used for discovery", c.id)
+	_ = c.SendResponse(reqID, &ua.ServiceFault{ResponseHeader: ua.ResponseHeader{
+		Timestamp: time.Now(), RequestHandle: handle, ServiceResult: ua.StatusBadSecurityPolicyRejected}})
+	if !closeChannel {
+		return nil
+	}
+	c.Close()
+	return fmt.Errorf("uasc: %s: channel can only be used for discovery", ua.StatusBadSecurityPolicyRejected)
 }
 
 // ErrResponseTooLarge is returned by SendResponse when the peer limits are exceeded.

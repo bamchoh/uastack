@@ -14,7 +14,7 @@ It has no dependencies beyond the Go standard library.
 |---|---|
 | Transport | opc.tcp (UA-CP: Hello/Ack/Error), message chunking in both directions |
 | Encoding | UA Binary (all 25 built-in types; 345 structures generated from `Opc.Ua.Types.bsd`) |
-| Security policies | None, Basic256Sha256, Aes128_Sha256_RsaOaep, Aes256_Sha256_RsaPss, ECC_nistP256, ECC_nistP384 (each with Sign and SignAndEncrypt) |
+| Security policies | None, Basic256Sha256, Aes128_Sha256_RsaOaep, Aes256_Sha256_RsaPss, ECC_nistP256, ECC_nistP384 (each with Sign and SignAndEncrypt). A server without a None endpoint still accepts a None secure channel for GetEndpoints / FindServers only, as the OPC Foundation stack does, so clients can read the endpoints before they connect securely |
 | Secure channel | OPN (asymmetric encryption and signing), MSG (symmetric encryption and HMAC), token renewal, sequence number checks |
 | Certificates | Self-signed certificates created automatically (RSA and ECC P-256 / P-384), a `pki/{own,trusted,issuer,rejected}` store with the same layout as the .NET stack, CA chain validation |
 | User authentication | Anonymous, UserName (passwords are RSA encrypted, also on None endpoints; on ECC endpoints they are sent as an EccEncryptedSecret), X509 certificates (ECC user certificates on ECC endpoints) |

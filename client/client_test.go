@@ -25,6 +25,7 @@ import (
 	"github.com/bamchoh/uastack/ua"
 	uaid "github.com/bamchoh/uastack/ua/id"
 	"github.com/bamchoh/uastack/uacert"
+	"github.com/bamchoh/uastack/uacp"
 	"github.com/bamchoh/uastack/uasc"
 )
 
@@ -495,5 +496,46 @@ func TestKeepAlive(t *testing.T) {
 	}
 	if _, err := idle.ReadValue(ctx(t), ts.id("Int")); !errors.Is(err, ua.StatusBadSessionIdInvalid) {
 		t.Fatalf("session without keep-alive: got %v, want BadSessionIdInvalid", err)
+	}
+}
+
+// A server with secure endpoints only: clients read the endpoints over a
+// channel with SecurityPolicy None (a discovery only channel) and then
+// connect securely, as with the OPC Foundation stack. A session over None
+// is refused.
+func TestSecureOnlyServer(t *testing.T) {
+	ts := startServer(t, true, func(c *server.Config) {
+		c.Security = []server.SecurityConfig{{PolicyURI: uasc.SecurityPolicyBasic256Sha256,
+			Modes: []ua.MessageSecurityMode{ua.MessageSecurityModeSignAndEncrypt}}}
+		c.UserTokens = []server.UserTokenType{server.UserTokenUserName}
+	})
+	eps, err := client.GetEndpoints(ctx(t), ts.url, uacp.ClientLimits{})
+	if err != nil {
+		t.Fatalf("GetEndpoints over None: %v", err)
+	}
+	if len(eps) != 1 || eps[0].SecurityPolicyUri != uasc.SecurityPolicyBasic256Sha256 {
+		t.Fatalf("endpoints = %+v", eps)
+	}
+	if _, err := client.FindServers(ctx(t), ts.url, uacp.ClientLimits{}); err != nil {
+		t.Errorf("FindServers over None: %v", err)
+	}
+
+	c, err := client.Dial(ctx(t), ts.url, client.Config{
+		SecurityPolicy: uasc.SecurityPolicyBasic256Sha256, SecurityMode: ua.MessageSecurityModeSignAndEncrypt,
+		Identity: client.UserName("user1", "password1"), AutoAcceptUntrustedCertificates: true,
+	})
+	if err != nil {
+		t.Fatalf("secure connection: %v", err)
+	}
+	if _, err := c.ReadValue(ctx(t), ts.id("Int")); err != nil {
+		t.Errorf("Read: %v", err)
+	}
+	_ = c.Close(ctx(t))
+
+	_, err = client.Dial(ctx(t), ts.url, client.Config{
+		SecurityPolicy: uasc.SecurityPolicyNone, Identity: client.UserName("user1", "password1"),
+	})
+	if !errors.Is(err, ua.StatusBadSecurityPolicyRejected) {
+		t.Errorf("session over None: %v, want BadSecurityPolicyRejected", err)
 	}
 }
